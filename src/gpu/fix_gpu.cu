@@ -448,8 +448,8 @@ void kernel_reduce(cuda::std::span<int> buffer, cuda::std::span<int> odata, int 
 int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memory_pool_ref& mr) {
 
     nvtx3::scoped_range range("image reduce");
-
-    int size = img.width * img.height;;
+    
+    int size = img.width * img.height;
 
     nvtxRangePushA("variable init");
 

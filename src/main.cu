@@ -160,6 +160,12 @@ int main(int argc, char* argv[])
                 break;
             case Mode::Gpu:
                 // TODO
+                cudaHostRegister(
+                    images[i].buffer,
+                    images[i].size() * sizeof(int),
+                    cudaHostRegisterDefault
+                );
+
                 fix_image_gpu(images[i], stream, mr);
                 break;
             case Mode::Industrial:
@@ -202,6 +208,8 @@ int main(int argc, char* argv[])
                     break;
                 case Mode::Gpu:
                     image.to_sort.total = compute_total_gpu(image, stream, mr);
+
+                    cudaHostUnregister(image.buffer);
                     break;
                 case Mode::Check:
                     // TODO
