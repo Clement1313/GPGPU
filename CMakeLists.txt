@@ -41,7 +41,10 @@ include_directories(src/gpu)
 add_executable(main src/main.cu src/fix_cpu.cu src/gpu/fix_gpu.cu)
 
 target_compile_options(main PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>)
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
+)
 
 target_link_libraries(main PRIVATE OpenMP::OpenMP_CXX CCCL::CCCL nvtx3-cpp)
