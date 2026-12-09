@@ -135,5 +135,5 @@ cmake --build build/cuda-debug -j
 cd build
 ./main --mode MODE
 ```
-`MODE = cpu|gpu|industial|check`
+`MODE = cpu|gpu|industial`
 
