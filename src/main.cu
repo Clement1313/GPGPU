@@ -195,6 +195,7 @@ int main(int argc, char* argv[])
                         stream.get()
                     );
                     stream.sync();
+
                     image.to_sort.total = total;
                     break;
                 }
@@ -240,7 +241,7 @@ int main(int argc, char* argv[])
     // Cleaning
     // TODO : Don't forget to update this if you change allocation style
     for (int i = 0; i < nb_images; ++i)
-        free(images[i].buffer);
-
+        //free(images[i].buffer);
+        cudaFreeHost(images[i].buffer);
     return 0;
 }
