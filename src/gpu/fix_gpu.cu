@@ -1,5 +1,4 @@
-#include "fix_cpu.cuh"
-#include "image.hh"
+#include "fix_gpu.cuh"
 
 #include <array>
 #include <numeric>
@@ -14,7 +13,7 @@ constexpr int GARBAGE_VALUE = -27;
 constexpr int HISTOGRAM_SIZE = 256;
 
 __global__
-void kernel_predicate(cuda::std::span<int> buffer, cuda::std::span<int> predicate) {
+void kernel_predicate(cuda::std::span<const int> buffer, cuda::std::span<int> predicate) {
     int id = blockDim.x * blockIdx.x + threadIdx.x;
 
     if (id < buffer.size())
@@ -132,7 +131,7 @@ void kernel_exclusive_scan(cuda::std::span<int> buffer, cuda::std::span<int> tmp
 }
 
 __global__
-void kernel_scatter(cuda::std::span<int> buffer, cuda::std::span<int> out, cuda::std::span<int> excl_predicate) {
+void kernel_scatter(cuda::std::span<const int> buffer, cuda::std::span<int> out, cuda::std::span<int> excl_predicate) {
     int id = blockDim.x * blockIdx.x + threadIdx.x;
 
     if (id >= buffer.size())
@@ -217,15 +216,14 @@ void kernel_equalization(cuda::std::span<int> buffer, cuda::std::span<int> cdf, 
 }
 
 
-void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool_ref& mr)
+cuda::device_buffer<int> fix_image_gpu(cuda::std::span<const int> buffer, cuda::stream& stream,
+                                       cuda::device_memory_pool_ref& mr, int image_size)
 {
     nvtx3::scoped_range range("image fix");
 
-    const int image_size = to_fix.width * to_fix.height;
-
     // CUDA
 
-    const int size = to_fix.size();
+    const int size = buffer.size();
 
     int block_size = 1024;
     int nb_block = cuda::ceil_div(size, block_size);
@@ -237,21 +235,6 @@ void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool
 
     nvtxRangePushA("init variable");
 
-    cuda::device_buffer<int> buffer(
-        stream,
-        mr,
-        size,
-        cuda::no_init
-    );
-
-    cudaMemcpyAsync(
-        buffer.data(),
-        to_fix.buffer,
-        size * sizeof(int),
-        cudaMemcpyHostToDevice,
-        stream.get()
-    );
-
     cuda::device_buffer<int> device_predicate(
         stream,
         mr,
@@ -259,7 +242,6 @@ void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool
         cuda::no_init
     );
 
-    stream.sync();
     nvtxRangePop();
 
     nvtxRangePushA("predicate kernel");
@@ -300,9 +282,17 @@ void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool
         stream.get()
     );
 
-    int counter = 0;
 
-    kernel_loop_back_scan<<<nb_block, block_size, block_size * sizeof(int), buffer.stream().get()>>>(device_predicate, flags, sum, prefix, &counter);
+    cuda::device_buffer<int> counter(stream, mr, 1, cuda::no_init);
+
+    cudaMemsetAsync(
+        counter.data(), 
+        0, 
+        sizeof(int), 
+        stream.get()
+    );
+
+    kernel_loop_back_scan<<<nb_block, block_size, block_size * sizeof(int), stream.get()>>>(device_predicate, flags, sum, prefix, counter.data());
 
     nvtxRangePop();
 
@@ -334,7 +324,7 @@ void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool
     cuda::device_buffer<int> fix_buffer(
         stream,
         mr,
-        size,
+        image_size,
         cuda::no_init
     );
 
@@ -401,19 +391,11 @@ void fix_image_gpu(Image& to_fix, cuda::stream& stream, cuda::device_memory_pool
 
     nvtxRangePop();
 
-    cudaMemcpyAsync(
-        to_fix.buffer, 
-        fix_buffer.data(), 
-        size * sizeof(int), 
-        cudaMemcpyDeviceToHost, 
-        stream.get()
-    );
-
-    stream.sync();
+    return fix_buffer;
 }
 
 __global__
-void kernel_reduce(cuda::std::span<int> buffer, cuda::std::span<int> odata, int size) {
+void kernel_reduce(cuda::std::span<const int> buffer, cuda::std::span<int> odata, int size) {
     unsigned int tid = threadIdx.x;
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -437,34 +419,16 @@ void kernel_reduce(cuda::std::span<int> buffer, cuda::std::span<int> odata, int 
     if (tid == 0) odata[blockIdx.x] = data[0];
 }
 
-int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memory_pool_ref& mr) {
+void compute_total_gpu(cuda::std::span<const int> pixels, cuda::std::span<int> scratch,
+                       int& host_total, cuda::stream& stream, cuda::device_memory_pool_ref& mr) {
 
     nvtx3::scoped_range range("image reduce");
 
-    int size = img.width * img.height;;
-
     nvtxRangePushA("variable init");
-
-    cuda::device_buffer<int> input(
-        stream,
-        mr,
-        size,
-        cuda::no_init
-    );
-
-    cudaMemcpyAsync(
-        input.data(), 
-        img.buffer, 
-        size * sizeof(int), 
-        cudaMemcpyHostToDevice,
-        stream.get()
-    );
-
-    cuda::std::span<int> input_span = cuda::std::span(input.data(), size);
 
     int block_size = 1024;
 
-    int nb_block = cuda::ceil_div(size, block_size);
+    int nb_block = cuda::ceil_div(static_cast<int>(pixels.size()), block_size);
 
     cuda::device_buffer<int> tmp(
         stream, 
@@ -475,13 +439,11 @@ int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memor
 
     cuda::std::span<int> tmp_span = cuda::std::span(tmp.data(), nb_block);
 
-    int result;
-
     nvtxRangePop();
 
     nvtxRangePushA("reduce kernel block level");
 
-    kernel_reduce<<<nb_block, block_size, block_size * sizeof(int), stream.get()>>>(input_span, tmp_span, input_span.size());
+    kernel_reduce<<<nb_block, block_size, block_size * sizeof(int), stream.get()>>>(pixels, tmp_span, pixels.size());
 
     nvtxRangePop();
     nvtxRangePushA("reduce kernel grid level");
@@ -491,9 +453,9 @@ int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memor
     while (count > 1) {
         const int next_count = cuda::ceil_div(count, block_size);
 
-        kernel_reduce<<<next_count, block_size, block_size * sizeof(int), stream.get()>>>(tmp_span, input_span, count);
+        kernel_reduce<<<next_count, block_size, block_size * sizeof(int), stream.get()>>>(tmp_span, scratch, count);
 
-        std::swap(input_span, tmp_span);
+        std::swap(scratch, tmp_span);
         count = next_count;
     }
 
@@ -502,7 +464,7 @@ int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memor
     nvtxRangePushA("copy res device to host");
 
     cudaMemcpyAsync(
-        &result,
+        &host_total,
         tmp_span.data(),
         sizeof(int),
         cudaMemcpyDeviceToHost,
@@ -511,7 +473,4 @@ int compute_total_gpu(const Image& img, cuda::stream& stream, cuda::device_memor
 
     nvtxRangePop();
 
-    stream.sync();
-
-    return result;
 }
