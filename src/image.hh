@@ -44,7 +44,10 @@ struct Image
         {
             // TODO : Isn't there a better way to allocate the CPU Memory
             // To speed up the Host-to-Device Transfert ?
-            buffer = (int *)malloc(width * height * sizeof(int));
+
+            //buffer = (int *)malloc(width * height * sizeof(int));
+            cudaMallocHost(&buffer, width * height * sizeof(int));
+
             infile.seekg(1, infile.cur);
             for (int i = 0; i < width * height; ++i)
             {
@@ -71,7 +74,8 @@ struct Image
             }
             // TODO : Isn't there a better way to allocate the CPU Memory
             // To speed up the Host-to-Device Transfert ?
-            buffer = (int *)malloc(image_size * sizeof(int));
+            //buffer = (int *)malloc(image_size * sizeof(int));
+            cudaMallocHost(&buffer, image_size * sizeof(int));
 
             std::stringstream lineStream(line);
             std::string s;

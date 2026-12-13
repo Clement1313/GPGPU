@@ -7,15 +7,16 @@
 #include <vector>
 #include <iostream>
 #include <algorithm>
-#include <sstream>
 #include <filesystem>
 #include <numeric>
+#include <optional>
 #include <string>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 
 #include <nvtx3/nvtx3.hpp>
+#include <cuda/buffer>
 
 enum class Mode { Cpu, Gpu, Industrial, Check, CheckIndustrial };
 
@@ -114,12 +115,30 @@ int main(int argc, char* argv[])
 
     Pipeline pipeline(filepaths);
 
-    // -- Main loop containing image retring from pipeline and fixing
-
     const int nb_images = pipeline.images.size();
     std::vector<Image> images(nb_images);
 
-    // - One CPU thread is launched for each image
+    constexpr int max_gpu_streams = 8;
+    std::vector<cuda::stream> gpu_streams;
+    std::optional<cuda::device_memory_pool_ref> gpu_memory_pool;
+
+    if (mode == Mode::Gpu || mode == Mode::Check)
+    {
+        const cuda::device_ref device{0};
+        const int stream_count = std::min(max_gpu_streams, nb_images);
+        gpu_streams.reserve(stream_count);
+        for (int i = 0; i < stream_count; ++i)
+            gpu_streams.emplace_back(device);
+        gpu_memory_pool.emplace(cuda::device_default_memory_pool(device));
+
+        nvtx3::scoped_range range("GPU memory pool warmup");
+        auto& warmup_stream = gpu_streams.front();
+        {
+            const auto size = pipeline.images.front().size();
+            cuda::device_buffer<int> warmup_buffer(warmup_stream, *gpu_memory_pool, size, cuda::no_init);
+        }
+        warmup_stream.sync();
+    }
 
     std::cout << "Done, starting compute" << std::endl;
 
@@ -130,96 +149,88 @@ int main(int argc, char* argv[])
 
     const auto compute_start = std::chrono::steady_clock::now();
 
-    #pragma omp parallel for
-    for (int i = 0; i < nb_images; ++i)
     {
-        // TODO : make it GPU compatible (aka faster)
-        // You will need to copy images one by one on the GPU
-        // You can store the images the way you want on the GPU
-        // But you should treat the pipeline as a pipeline :
-        // You *must not* copy all the images and only then do the computations
-        // You must get the image from the pipeline as they arrive and launch computations right away
-        // There are still ways to speeds this process of course
-        images[i] = pipeline.get_image(i);
+        nvtx3::scoped_range range("fix and compute total images");
 
-        switch (mode)
-        {
-            case Mode::Cpu:
-                fix_image_cpu(images[i]);
-                break;
-            case Mode::Gpu:
-                // TODO
-                fix_image_gpu(images[i]);
-                break;
-            case Mode::Industrial:
-                // TODO
-                fix_image_industrial(images[i]);
-                break;
-            case Mode::Check:
-            {
-                refs[i] = images[i];
-                const std::size_t bytes = images[i].size() * sizeof(*images[i].buffer);
-                refs[i].buffer = static_cast<decltype(refs[i].buffer)>(std::malloc(bytes));
-                std::memcpy(refs[i].buffer, images[i].buffer, bytes);
-                fix_image_cpu(refs[i]);
-                fix_image_gpu(images[i]);
-                break;
-            }
-            case Mode::CheckIndustrial:
-            {
-                refs[i] = images[i];
-                const std::size_t bytes = images[i].size() * sizeof(*images[i].buffer);
-                refs[i].buffer = static_cast<decltype(refs[i].buffer)>(std::malloc(bytes));
-                std::memcpy(refs[i].buffer, images[i].buffer, bytes);
-                fix_image_cpu(refs[i]);
-                fix_image_industrial(images[i]);
-                break;
-            }
-        }
-    }
-
-    std::cout << "Done with compute, starting stats" << std::endl;
-
-    // -- All images are now fixed : compute stats (total then sort)
-
-    // - First compute the total of each image
-
-    // TODO : make it GPU compatible (aka faster)
-    // You can use multiple CPU threads for your GPU version using openmp or not
-    // Up to you :)
-    {
-        nvtx3::scoped_range range("compute total all images");
         #pragma omp parallel for
         for (int i = 0; i < nb_images; ++i)
         {
             auto& image = images[i];
-            const int image_size = image.width * image.height;
+            image = pipeline.get_image(i);
+
+            // Keep a CPU-fixed copy of the image to compare with
+            if (is_check)
+            {
+                refs[i] = image;
+                const std::size_t bytes = image.size() * sizeof(*image.buffer);
+                refs[i].buffer = static_cast<decltype(refs[i].buffer)>(std::malloc(bytes));
+                std::memcpy(refs[i].buffer, image.buffer, bytes);
+                fix_image_cpu(refs[i]);
+            }
+
             switch (mode)
             {
                 case Mode::Cpu:
+                {
+                    fix_image_cpu(image);
+                    const int image_size = image.width * image.height;
                     image.to_sort.total = std::reduce(image.buffer, image.buffer + image_size, 0);
                     break;
+                }
                 case Mode::Gpu:
-                    image.to_sort.total = compute_total_gpu(image);
-                    break;
                 case Mode::Check:
-                    // TODO
-                    image.to_sort.total = compute_total_gpu(image);
+                {
+                    auto& stream = gpu_streams[i % gpu_streams.size()];
+
+                    const int image_size = image.width * image.height;
+                    const int size = image.size();
+
+                    cuda::device_buffer<int> buffer(
+                        stream,
+                        *gpu_memory_pool,
+                        size,
+                        cuda::no_init
+                    );
+
+                    cudaMemcpyAsync(
+                        buffer.data(),
+                        image.buffer,
+                        size * sizeof(int),
+                        cudaMemcpyHostToDevice,
+                        stream.get()
+                    );
+
+                    cuda::std::span<int> input_pixels(buffer.data(), size);
+                    auto fixed_pixels = fix_image_gpu(input_pixels, stream, *gpu_memory_pool, image_size);
+
+                    int total;
+                    compute_total_gpu({fixed_pixels.data(), fixed_pixels.size()}, input_pixels,
+                                      total, stream, *gpu_memory_pool);
+
+                    cudaMemcpyAsync(
+                        image.buffer,
+                        fixed_pixels.data(),
+                        fixed_pixels.size() * sizeof(int),
+                        cudaMemcpyDeviceToHost,
+                        stream.get()
+                    );
+                    stream.sync();
+
+                    image.to_sort.total = total;
                     break;
+                }
                 case Mode::Industrial:
-                    // TODO :
-                    // image.to_sort.total = compute_total_industrial(image);
-                    break;
                 case Mode::CheckIndustrial:
-                    // TODO :
-                    // image.to_sort.total = compute_total_industrial(image);
+                    // Also computes image.to_sort.total
+                    fix_image_industrial(image);
                     break;
             }
         }
+
+        if (mode != Mode::Cpu)
+            cudaDeviceSynchronize();
     }
 
-    if (mode != Mode::Cpu)
-        cudaDeviceSynchronize();
     if (stats)
     {
         const double total_ms = std::chrono::duration<double, std::milli>(
@@ -228,27 +239,6 @@ int main(int argc, char* argv[])
                   << " ms, average per image : " << total_ms / nb_images << " ms" << std::endl;
     }
     
-    // - All totals are known, sort images accordingly (OPTIONAL)
-    // Moving the actual images is too expensive, sort image indices instead
-    // Copying to an id array and sort it instead
-
-    // TODO OPTIONAL : for you GPU version you can store it the way you want
-    // But just like the CPU version, moving the actual images while sorting will be too slow
-    using ToSort = Image::ToSort;
-    std::vector<ToSort> to_sort(nb_images);
-    std::generate(to_sort.begin(), to_sort.end(), [n = 0, &images] () mutable
-    {
-        return images[n++].to_sort;
-    });
-
-    // TODO OPTIONAL : make it GPU compatible (aka faster)
-    std::sort(to_sort.begin(), to_sort.end(), [](ToSort a, ToSort b) {
-        return a.total < b.total;
-    });
-
-    // TODO : Test here that you have the same results
-    // You can compare visually and should compare image vectors values and "total" values
-    // If you did the sorting, check that the ids are in the same order
     if (is_check)
     {
         int nb_errors = 0;
@@ -277,13 +267,21 @@ int main(int argc, char* argv[])
             free(refs[i].buffer);
     }
 
-    for (const auto& id_sorted : to_sort)
+    // Sort vector positions by total. File IDs are used for output.
+    std::vector<std::size_t> sorted_indices(images.size());
+    std::iota(sorted_indices.begin(), sorted_indices.end(), std::size_t{0});
+
+    // TODO OPTIONAL : make it GPU compatible (aka faster)
+    std::sort(sorted_indices.begin(), sorted_indices.end(), [&images](std::size_t a, std::size_t b) {
+        return images[a].to_sort.total < images[b].to_sort.total;
+    });
+
+    for (const auto index : sorted_indices)
     {
-        std::cout << "Image #" << images[id_sorted.id].to_sort.id << " total : " << images[id_sorted.id].to_sort.total << std::endl;
-        std::ostringstream oss;
-        oss << "Image#" << images[id_sorted.id].to_sort.id << ".pgm";
-        std::string str = oss.str();
-        images[id_sorted.id].write(str);
+        const auto& image = images[index];
+        const auto id = image.to_sort.id;
+        std::cout << "Image #" << id << " total : " << image.to_sort.total << std::endl;
+        image.write("Image#" + std::to_string(id) + ".pgm");
     }
 
     std::cout << "Done, the internet is safe now :)" << std::endl;
@@ -291,7 +289,7 @@ int main(int argc, char* argv[])
     // Cleaning
     // TODO : Don't forget to update this if you change allocation style
     for (int i = 0; i < nb_images; ++i)
-        free(images[i].buffer);
-
+        //free(images[i].buffer);
+        cudaFreeHost(images[i].buffer);
     return 0;
 }

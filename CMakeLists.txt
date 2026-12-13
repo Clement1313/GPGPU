@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.26.4 FATAL_ERROR)
 project(project_irgpua LANGUAGES CXX CUDA)
 
+get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT is_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 find_package(CUDAToolkit REQUIRED)
 
 find_package(OpenMP REQUIRED)
@@ -36,7 +41,10 @@ include_directories(src/gpu)
 add_executable(main src/main.cu src/fix_cpu.cu src/gpu/fix_gpu.cu src/gpu/fix_gpu_industrial.cu)
 
 target_compile_options(main PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>)
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
+)
 
 target_link_libraries(main PRIVATE OpenMP::OpenMP_CXX CCCL::CCCL nvtx3-cpp)
