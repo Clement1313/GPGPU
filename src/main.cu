@@ -2,6 +2,7 @@
 #include "pipeline.hh"
 #include "fix_cpu.cuh"
 #include "gpu/fix_gpu.cuh"
+#include "gpu/fix_gpu_industrial.cuh"
 
 #include <vector>
 #include <iostream>
@@ -11,12 +12,13 @@
 #include <optional>
 #include <string>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 
 #include <nvtx3/nvtx3.hpp>
 #include <cuda/buffer>
 
-enum class Mode { Cpu, Gpu, Industrial };
+enum class Mode { Cpu, Gpu, Industrial, Check, CheckIndustrial };
 
 static Mode parse_mode(int argc, char* argv[])
 {
@@ -26,8 +28,10 @@ static Mode parse_mode(int argc, char* argv[])
             const std::string m = argv[i + 1];
             if (m == "cpu")   return Mode::Cpu;
             if (m == "gpu")   return Mode::Gpu;
-            if (m == "industial")   return Mode::Industrial;
-            std::cerr << "Unknown mode: " << m << " (cpu|gpu|industial)" << std::endl;
+            if (m == "industrial")   return Mode::Industrial;
+            if (m == "check") return Mode::Check;
+            if (m == "check-industrial") return Mode::CheckIndustrial;
+            std::cerr << "Unknown mode: " << m << " (cpu|gpu|industrial|check|check-industrial)" << std::endl;
             std::exit(1);
         }
     return Mode::Cpu;
@@ -56,7 +60,7 @@ static std::string parse_input(int argc, char* argv[])
     }
 
     std::cerr << "Usage: " << argv[0]
-              << " --input <file|directory> --mode <cpu|gpu|industial>\n";
+              << " --input <file|directory> --mode <cpu|gpu|industrial|check|check-industrial>\n";
     std::exit(1);
 }
 
@@ -118,7 +122,7 @@ int main(int argc, char* argv[])
     std::vector<cuda::stream> gpu_streams;
     std::optional<cuda::device_memory_pool_ref> gpu_memory_pool;
 
-    if (mode == Mode::Gpu)
+    if (mode == Mode::Gpu || mode == Mode::Check)
     {
         const cuda::device_ref device{0};
         const int stream_count = std::min(max_gpu_streams, nb_images);
@@ -138,6 +142,11 @@ int main(int argc, char* argv[])
 
     std::cout << "Done, starting compute" << std::endl;
 
+    std::vector<Image> refs;
+    const bool is_check = (mode == Mode::Check || mode == Mode::CheckIndustrial);
+    if (is_check)
+        refs.resize(nb_images);
+
     const auto compute_start = std::chrono::steady_clock::now();
 
     {
@@ -149,6 +158,16 @@ int main(int argc, char* argv[])
             auto& image = images[i];
             image = pipeline.get_image(i);
 
+            // Keep a CPU-fixed copy of the image to compare with
+            if (is_check)
+            {
+                refs[i] = image;
+                const std::size_t bytes = image.size() * sizeof(*image.buffer);
+                refs[i].buffer = static_cast<decltype(refs[i].buffer)>(std::malloc(bytes));
+                std::memcpy(refs[i].buffer, image.buffer, bytes);
+                fix_image_cpu(refs[i]);
+            }
+
             switch (mode)
             {
                 case Mode::Cpu:
@@ -159,6 +178,7 @@ int main(int argc, char* argv[])
                     break;
                 }
                 case Mode::Gpu:
+                case Mode::Check:
                 {
                     auto& stream = gpu_streams[i % gpu_streams.size()];
 
@@ -200,9 +220,9 @@ int main(int argc, char* argv[])
                     break;
                 }
                 case Mode::Industrial:
-                    // TODO
-                    // fix_image_industial(image);
-                    // image.to_sort.total = compute_total_industial(image);
+                case Mode::CheckIndustrial:
+                    // Also computes image.to_sort.total
+                    fix_image_industrial(image);
                     break;
             }
         }
@@ -219,6 +239,34 @@ int main(int argc, char* argv[])
                   << " ms, average per image : " << total_ms / nb_images << " ms" << std::endl;
     }
     
+    if (is_check)
+    {
+        int nb_errors = 0;
+        for (int i = 0; i < nb_images; ++i)
+        {
+            const int image_size = images[i].width * images[i].height;
+            const int ref_total = std::reduce(refs[i].buffer, refs[i].buffer + image_size, 0);
+
+            if (!std::equal(images[i].buffer, images[i].buffer + image_size, refs[i].buffer))
+            {
+                std::cerr << "[CHECK] Image #" << i << " : pixels differ" << std::endl;
+                ++nb_errors;
+            }
+            if (images[i].to_sort.total != ref_total)
+            {
+                std::cerr << "[CHECK] Image #" << i << " : total differs (gpu="
+                          << images[i].to_sort.total << ", cpu=" << ref_total << ")" << std::endl;
+                ++nb_errors;
+            }
+        }
+        const char* ok_msg = (mode == Mode::CheckIndustrial) ? "[CHECK] OK, INDUSTRIAL == CPU"
+                                                             : "[CHECK] OK, GPU == CPU";
+        std::cout << (nb_errors == 0 ? ok_msg : "[CHECK] FAILED") << std::endl;
+
+        for (int i = 0; i < nb_images; ++i)
+            free(refs[i].buffer);
+    }
+
     // Sort vector positions by total. File IDs are used for output.
     std::vector<std::size_t> sorted_indices(images.size());
     std::iota(sorted_indices.begin(), sorted_indices.end(), std::size_t{0});
